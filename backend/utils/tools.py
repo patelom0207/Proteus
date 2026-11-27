@@ -1,3 +1,4 @@
+import asyncio
 import contextvars
 import logging
 import subprocess
@@ -337,3 +338,81 @@ async def edit_file(target_file: str, instructions: str, code_edit: str) -> str:
         return summary
     except Exception as e:
         return f"Error editing file: {e}"
+
+
+# ---------------------------------------------------------------------------
+# Tool 6: run_terminal_command
+# ---------------------------------------------------------------------------
+
+
+@tool
+async def run_terminal_command(command: str, is_background: bool = False) -> str:
+    """Run a terminal command in the project workspace directory.
+
+    Use this to build, test, install dependencies, run scripts, or inspect git state.
+
+    Args:
+        command: The terminal command to execute (single line).
+        is_background: If true, start in the background and return immediately with the PID.
+
+    Returns:
+        Command output (stdout + stderr), or a background process PID message.
+    """
+    try:
+        project_dir = current_project_dir.get()
+
+        if is_background:
+            process = await asyncio.create_subprocess_shell(
+                command,
+                cwd=str(project_dir),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            return f"Background process started (PID {process.pid})."
+
+        process = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(project_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(), timeout=30
+            )
+        except asyncio.TimeoutError:
+            process.kill()
+            return "Error: Command timed out after 30 seconds."
+
+        output = ""
+        if stdout:
+            output += stdout.decode(errors="replace")
+        if stderr:
+            output += ("\n" if output else "") + stderr.decode(errors="replace")
+
+        if process.returncode != 0:
+            output += f"\n(Exit code: {process.returncode})"
+
+        return output.strip() if output.strip() else "(No output)"
+    except Exception as e:
+        return f"Error running command: {e}"
+
+
+# ---------------------------------------------------------------------------
+# All tools for the agent
+# ---------------------------------------------------------------------------
+
+BASE_TOOLS = [
+    list_dir,
+    read_file,
+    grep_search,
+    create_file,
+    edit_file,
+    run_terminal_command,
+]
+
+
+def get_available_tools() -> list:
+    """Return the list of tools available to the agent."""
+    return list(BASE_TOOLS)
