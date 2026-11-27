@@ -6,6 +6,8 @@ from typing import Optional
 
 from langchain_core.tools import tool
 
+from utils.config import get_secondary_client, get_secondary_model
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -193,3 +195,145 @@ async def grep_search(
         return "Error: ripgrep (rg) is not installed."
     except Exception as e:
         return f"Error searching: {e}"
+
+
+# ---------------------------------------------------------------------------
+# Tool 4: create_file
+# ---------------------------------------------------------------------------
+
+
+@tool
+async def create_file(target_file: str, content: str) -> str:
+    """Create a new file in the project workspace with the given content.
+
+    Creates intermediate directories as needed. Fails if the file already exists —
+    use edit_file to modify existing files.
+
+    Args:
+        target_file: Path for the new file, relative to the project root.
+        content: The full content to write to the file.
+
+    Returns:
+        Success or error message.
+    """
+    try:
+        resolved = _resolve_path(target_file)
+        if resolved.exists():
+            return (
+                f"Error: File '{target_file}' already exists. "
+                "Use edit_file to modify it."
+            )
+
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved.write_text(content, encoding="utf-8")
+
+        line_count = len(content.splitlines())
+        return f"Successfully created '{target_file}' ({line_count} lines)."
+    except Exception as e:
+        return f"Error creating file: {e}"
+
+
+# ---------------------------------------------------------------------------
+# Tool 5: edit_file  (uses a secondary LLM to apply the edit)
+# ---------------------------------------------------------------------------
+
+EDIT_APPLY_PROMPT = """\
+You are a precise code editor. You will receive:
+1. The ORIGINAL file content.
+2. A short instruction describing the intended change.
+3. A CODE EDIT where unchanged sections are represented by comments such as
+   "// ... existing code ..." or "# ... existing code ...".
+
+Your task: merge the code edit into the original file and return the COMPLETE
+updated file content.
+
+Rules:
+- Replace each "... existing code ..." marker with the corresponding original code.
+- Apply all changes exactly as described in the code edit.
+- Return ONLY the raw file content — no explanations, no markdown fences.
+- Preserve exact indentation and formatting of unchanged code."""
+
+def _get_secondary_client():
+    """Return an OpenAI-compatible client for the current provider."""
+    return get_secondary_client()
+
+
+def _get_secondary_model() -> str:
+    """Return the secondary model name for the current provider."""
+    return get_secondary_model()
+
+
+@tool
+async def edit_file(target_file: str, instructions: str, code_edit: str) -> str:
+    """Edit an existing file using a secondary model to apply the change.
+
+    Represent unchanged sections with "// ... existing code ..." (or the
+    language-appropriate comment style). Include enough surrounding context
+    so the change location is unambiguous.
+
+    Args:
+        target_file: Path to the file to modify, relative to the project root.
+        instructions: One sentence describing the change (guides the applier model).
+        code_edit: The minimal edit with "// ... existing code ..." for gaps.
+
+    Returns:
+        Success message with a summary, or an error message.
+    """
+    try:
+        resolved = _resolve_path(target_file)
+        if not resolved.exists():
+            return f"Error: File '{target_file}' does not exist. Use create_file instead."
+        if not resolved.is_file():
+            return f"Error: '{target_file}' is not a file."
+
+        original_content = resolved.read_text(encoding="utf-8", errors="replace")
+
+        client = _get_secondary_client()
+        response = await client.chat.completions.create(
+            model=_get_secondary_model(),
+            messages=[
+                {"role": "system", "content": EDIT_APPLY_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"## Original file: {target_file}\n\n"
+                        f"```\n{original_content}\n```\n\n"
+                        f"## Instruction\n{instructions}\n\n"
+                        f"## Code edit\n```\n{code_edit}\n```"
+                    ),
+                },
+            ],
+            temperature=0,
+        )
+
+        new_content = response.choices[0].message.content
+        if new_content is None:
+            return "Error: The applier model returned no content."
+
+        new_content = new_content.strip()
+
+        # Strip markdown fences if the model added them
+        if new_content.startswith("```"):
+            lines = new_content.splitlines()
+            if lines[-1].strip() == "```":
+                new_content = "\n".join(lines[1:-1])
+
+        # Ensure trailing newline
+        if not new_content.endswith("\n"):
+            new_content += "\n"
+
+        resolved.write_text(new_content, encoding="utf-8")
+
+        orig_line_count = len(original_content.splitlines())
+        new_line_count = len(new_content.splitlines())
+        delta = new_line_count - orig_line_count
+
+        summary = f"Successfully edited '{target_file}'."
+        if delta > 0:
+            summary += f" (+{delta} lines)"
+        elif delta < 0:
+            summary += f" ({delta} lines)"
+
+        return summary
+    except Exception as e:
+        return f"Error editing file: {e}"
