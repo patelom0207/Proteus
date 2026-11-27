@@ -1,4 +1,5 @@
 import logging
+import shutil
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -19,6 +20,7 @@ from utils.db import (
     save_message,
     update_conversation_title,
 )
+from utils.tools import DEMO_CODE_BASE
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,7 @@ async def generate_conversation_title(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    DEMO_CODE_BASE.mkdir(parents=True, exist_ok=True)
     yield
 
 
@@ -107,6 +110,7 @@ class Message(BaseModel):
 @app.post("/projects", response_model=Project)
 async def create_project_route(request: CreateProjectRequest):
     project_id, created_at = await create_project(request.name)
+    (DEMO_CODE_BASE / project_id).mkdir(parents=True, exist_ok=True)
     return Project(id=project_id, name=request.name, created_at=created_at)
 
 
@@ -121,6 +125,9 @@ async def delete_project_route(project_id: str):
     deleted = await delete_project(project_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Project not found")
+    workspace = DEMO_CODE_BASE / project_id
+    if workspace.exists():
+        shutil.rmtree(workspace)
     return {"ok": True}
 
 
