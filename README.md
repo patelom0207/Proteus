@@ -57,9 +57,3 @@ These were built for me and my friends, each in 1-2 prompts:
 git clone https://github.com/patelom0207/proteus.git
 cd proteus
 ```
-
----
-
-## 👤 Author
-
-Built by **Om Patel** · [LinkedIn](https://www.linkedin.com/in/om-b-patel) · [GitHub](https://github.com/patelom0207)
