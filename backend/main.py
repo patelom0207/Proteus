@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -5,15 +6,48 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from utils.ai import get_chat_response
+from utils.config import get_secondary_client, get_secondary_model
 from utils.db import (
     create_conversation,
     create_project,
     delete_project,
     get_history,
+    get_messages,
     init_db,
+    list_conversations as db_list_conversations,
     list_projects as db_list_projects,
     save_message,
+    update_conversation_title,
 )
+
+logger = logging.getLogger(__name__)
+
+
+async def generate_conversation_title(
+    user_message: str, assistant_message: str, provider: str = "openai"
+) -> str:
+    """Generate a short conversation title from the first message exchange."""
+    client = get_secondary_client(provider)
+    model = get_secondary_model(provider)
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Generate a concise 3-6 word title for this conversation. "
+                    "Return only the title text, nothing else. No quotes or punctuation at the end."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"User: {user_message[:500]}\n\nAssistant: {assistant_message[:500]}",
+            },
+        ],
+        max_completion_tokens=20,
+        temperature=0.5,
+    )
+    return response.choices[0].message.content.strip()
 
 
 @asynccontextmanager
@@ -53,6 +87,18 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     message: str
     conversation_id: str
+
+
+class Conversation(BaseModel):
+    id: str
+    title: str | None = None
+    created_at: str
+
+
+class Message(BaseModel):
+    role: str
+    content: str
+    created_at: str
 
 
 # --- Project Routes ---
@@ -95,7 +141,30 @@ async def chat(request: ChatRequest):
 
     await save_message(conv_id, "assistant", assistant_msg)
 
+    # Generate title for new conversations
+    if not request.conversation_id:
+        try:
+            title = await generate_conversation_title(request.query, assistant_msg)
+            await update_conversation_title(conv_id, title)
+        except Exception:
+            logger.exception("Failed to generate conversation title")
+
     return ChatResponse(message=assistant_msg, conversation_id=conv_id)
+
+
+# --- Conversation Routes ---
+
+
+@app.get("/projects/{project_id}/conversations", response_model=list[Conversation])
+async def list_conversations(project_id: str):
+    rows = await db_list_conversations(project_id)
+    return [Conversation(**r) for r in rows]
+
+
+@app.get("/conversations/{conversation_id}", response_model=list[Message])
+async def get_conversation(conversation_id: str):
+    rows = await get_messages(conversation_id)
+    return [Message(**r) for r in rows]
 
 
 if __name__ == "__main__":
