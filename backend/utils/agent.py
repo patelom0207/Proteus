@@ -54,9 +54,19 @@ class EvolveAgent:
         self,
         history: list[dict],
         active_tabs: list[dict] | None = None,
+        rules: list[str] | None = None,
     ) -> list:
         """Convert dict-based history to LangChain message objects."""
         prompt = SYSTEM_PROMPT
+
+        if rules:
+            rule_lines = "\n".join(f"- {r}" for r in rules)
+            prompt += (
+                "\n\n## Agent Memory\n"
+                "The following rules were learned from previous interactions with this user.\n"
+                "Follow them unless the user explicitly overrides one.\n"
+                + rule_lines
+            )
 
         if active_tabs:
             tab_lines = []
@@ -101,11 +111,12 @@ class EvolveAgent:
         self,
         history: list[dict],
         project_id: str,
+        rules: list[str] | None = None,
         provider: str = "openai",
     ) -> str:
         """Send conversation history to the LLM, execute any tool calls, and return the final reply."""
         bound_llm = self._prepare_request(project_id, provider=provider)
-        messages = self._build_messages(history)
+        messages = self._build_messages(history, rules=rules)
 
         while True:
             response = await bound_llm.ainvoke(messages)
@@ -133,6 +144,7 @@ class EvolveAgent:
         project_id: str,
         active_tabs: list[dict] | None = None,
         pending_tab_requests: dict | None = None,
+        rules: list[str] | None = None,
         provider: str = "openai",
     ) -> AsyncGenerator[dict, None]:
         """Stream conversation history to the LLM, execute tool calls, and yield event dicts.
@@ -147,6 +159,7 @@ class EvolveAgent:
         messages = self._build_messages(
             history,
             active_tabs=active_tabs,
+            rules=rules,
         )
 
         # Set up the outbound queue so get_tab_content can push events
