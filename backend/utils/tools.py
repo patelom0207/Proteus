@@ -8,7 +8,7 @@ from typing import Optional
 
 from langchain_core.tools import tool
 
-from utils.config import get_secondary_client, get_secondary_model
+from utils.config import current_provider, get_secondary_client, get_secondary_model
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -431,6 +431,65 @@ async def run_terminal_command(command: str, is_background: bool = False) -> str
 
 
 # ---------------------------------------------------------------------------
+# Tool 7: codebase_search  (Graph RAG semantic search)
+# ---------------------------------------------------------------------------
+
+
+@tool
+async def codebase_search(
+    query: str,
+    target_directories: Optional[list[str]] = None,
+    explanation: Optional[str] = None,
+) -> str:
+    """Search the codebase by meaning (semantic search) using Graph RAG.
+
+    Finds the most relevant code snippets by combining vector similarity with
+    a code knowledge graph that captures imports, function calls, and exports.
+    Use this when you're not sure of the exact symbol/string and want to find
+    code related to a concept.
+
+    Args:
+        query: Natural-language search text. Prefer using the user's exact wording.
+        target_directories: Optional list of directory paths to narrow the search scope.
+        explanation: One sentence on why you're using this search (for logging).
+
+    Returns:
+        Top matching code snippets with file paths, line numbers, relationship
+        context, and relevance scores.
+    """
+    from utils.graph_rag import get_or_build_index
+
+    try:
+        project_dir = current_project_dir.get()
+
+        if explanation:
+            logger.info("[codebase_search] %s", explanation)
+
+        index = await get_or_build_index(project_dir)
+        results = await index.search(query, target_directories)
+
+        if not results:
+            return "No relevant code found for the given query."
+
+        # Format results for the LLM
+        parts: list[str] = []
+        for i, r in enumerate(results, 1):
+            header = f"## Result {i}  (score: {r['score']})  —  {r['file']}:{r['start_line']}-{r['end_line']}"
+            meta_parts: list[str] = []
+            if r.get("entities"):
+                meta_parts.append("Entities: " + ", ".join(r["entities"]))
+            if r.get("related"):
+                meta_parts.append("Related: " + ", ".join(r["related"]))
+            meta = "\n".join(meta_parts)
+            code = r["content"]
+            parts.append(f"{header}\n{meta}\n```\n{code}\n```")
+
+        return "\n\n".join(parts)
+    except Exception as e:
+        return f"Error in codebase search: {e}"
+
+
+# ---------------------------------------------------------------------------
 # Tool 8: get_tab_content  (fetches page content from the user's browser)
 # ---------------------------------------------------------------------------
 
@@ -787,8 +846,11 @@ BASE_TOOLS = [
     load_extension,
     read_context,
 ]
+ALL_TOOLS = BASE_TOOLS + [codebase_search]
 
 
-def get_available_tools() -> list:
-    """Return the list of tools available to the agent."""
+def get_available_tools(include_codebase_search: bool = True) -> list:
+    """Return the tool list, optionally excluding codebase_search."""
+    if include_codebase_search:
+        return list(ALL_TOOLS)
     return list(BASE_TOOLS)

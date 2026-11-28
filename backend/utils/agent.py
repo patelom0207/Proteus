@@ -6,9 +6,9 @@ from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from utils.config import PROVIDERS, current_provider
-from utils.prompts import SYSTEM_PROMPT
+from utils.prompts import CODEBASE_SEARCH_UNAVAILABLE_NOTE, SYSTEM_PROMPT
 from utils.tools import (
-    BASE_TOOLS,
+    ALL_TOOLS,
     DEMO_CODE_BASE,
     current_console_log_cache,
     current_outbound_queue,
@@ -30,7 +30,7 @@ class EvolveAgent:
             for name, cfg in PROVIDERS.items()
         }
         # Full tool lookup dict — used for dispatching tool calls at runtime
-        self.all_tools = {t.name: t for t in BASE_TOOLS}
+        self.all_tools = {t.name: t for t in ALL_TOOLS}
 
     def _resolve_tool_name(self, name: str) -> str:
         """Resolve a tool name, handling duplicated names from streaming chunk concatenation.
@@ -53,11 +53,14 @@ class EvolveAgent:
     def _build_messages(
         self,
         history: list[dict],
+        codebase_search_available: bool = True,
         active_tabs: list[dict] | None = None,
         rules: list[str] | None = None,
     ) -> list:
         """Convert dict-based history to LangChain message objects."""
         prompt = SYSTEM_PROMPT
+        if not codebase_search_available:
+            prompt += CODEBASE_SEARCH_UNAVAILABLE_NOTE
 
         if rules:
             rule_lines = "\n".join(f"- {r}" for r in rules)
@@ -100,12 +103,26 @@ class EvolveAgent:
         return project_dir
 
     def _prepare_request(self, project_id: str, provider: str = "openai"):
-        """Set the project and provider context and return an LLM bound to the agent's tools."""
-        self._set_project_context(project_id)
+        """Set context, start background build if needed, return (bound_llm, cs_available).
+
+        Determines whether the codebase_search tool should be exposed for this
+        request based on graph index readiness.  If the index isn't ready, a
+        background build is kicked off automatically.
+        """
+        from utils.graph_rag import is_index_ready, start_background_build
+
+        project_dir = self._set_project_context(project_id)
         current_provider.set(provider)
 
+        cs_available = is_index_ready(project_dir)
+        if not cs_available:
+            start_background_build(project_dir)
+
+        tools_list = get_available_tools(include_codebase_search=cs_available)
         base_llm = self._llms.get(provider, self._llms["openai"])
-        return base_llm.bind_tools(get_available_tools())
+        bound_llm = base_llm.bind_tools(tools_list)
+
+        return bound_llm, cs_available
 
     async def get_chat_response(
         self,
@@ -115,8 +132,8 @@ class EvolveAgent:
         provider: str = "openai",
     ) -> str:
         """Send conversation history to the LLM, execute any tool calls, and return the final reply."""
-        bound_llm = self._prepare_request(project_id, provider=provider)
-        messages = self._build_messages(history, rules=rules)
+        bound_llm, cs_available = self._prepare_request(project_id, provider=provider)
+        messages = self._build_messages(history, codebase_search_available=cs_available, rules=rules)
 
         while True:
             response = await bound_llm.ainvoke(messages)
@@ -155,9 +172,10 @@ class EvolveAgent:
         - {"type": "tool_end", "name": "..."} when a tool finishes
         - {"type": "request_tab_content", ...} when a tool needs browser data
         """
-        bound_llm = self._prepare_request(project_id, provider=provider)
+        bound_llm, cs_available = self._prepare_request(project_id, provider=provider)
         messages = self._build_messages(
             history,
+            codebase_search_available=cs_available,
             active_tabs=active_tabs,
             rules=rules,
         )
