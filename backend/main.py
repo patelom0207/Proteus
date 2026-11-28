@@ -1,8 +1,10 @@
+import asyncio
+import json
 import logging
 import shutil
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -159,6 +161,92 @@ async def chat(request: ChatRequest):
             logger.exception("Failed to generate conversation title")
 
     return ChatResponse(message=assistant_msg, conversation_id=conv_id)
+
+
+@app.websocket("/ws/{project_id}")
+async def ws_chat(websocket: WebSocket, project_id: str):
+    await websocket.accept()
+
+    try:
+        while True:
+            data = await websocket.receive_json()
+            if data.get("type") != "chat":
+                continue
+
+            query = data["query"]
+            conversation_id = data.get("conversation_id")
+            provider = data.get("provider", "openai")
+
+            if conversation_id:
+                conv_id = conversation_id
+            else:
+                conv_id, _ = await create_conversation(project_id)
+
+            await save_message(conv_id, "user", query)
+            history = await get_history(conv_id)
+
+            # Let the client know the conversation id first
+            await websocket.send_json(
+                {"type": "conversation_id", "conversation_id": conv_id}
+            )
+
+            collected: list[str] = []
+            try:
+                async for event in agent.stream_chat_response(
+                    history,
+                    project_id=project_id,
+                    provider=provider,
+                ):
+                    if event["type"] == "content":
+                        collected.append(event["content"])
+                    await websocket.send_json(event)
+
+                content = "".join(collected)
+                await save_message(conv_id, "assistant", content)
+                await websocket.send_json(
+                    {
+                        "type": "done",
+                        "conversation_id": conv_id,
+                        "content": content,
+                    }
+                )
+
+                # Generate a title for new conversations
+                if not conversation_id:
+
+                    async def _generate_and_send_title(
+                        ws: WebSocket, cid: str, user_msg: str, asst_msg: str,
+                        prov: str = "openai",
+                    ):
+                        try:
+                            title = await generate_conversation_title(user_msg, asst_msg, provider=prov)
+                            await update_conversation_title(cid, title)
+                            await ws.send_json(
+                                {
+                                    "type": "conversation_title",
+                                    "conversation_id": cid,
+                                    "title": title,
+                                }
+                            )
+                        except Exception:
+                            logger.exception("Failed to generate conversation title")
+
+                    asyncio.create_task(
+                        _generate_and_send_title(websocket, conv_id, query, content, provider)
+                    )
+
+            except WebSocketDisconnect:
+                break
+            except Exception as exc:
+                logger.exception("Error during agent streaming")
+                try:
+                    await websocket.send_json(
+                        {"type": "error", "message": str(exc)}
+                    )
+                except Exception:
+                    break
+    except WebSocketDisconnect:
+        pass
 
 
 # --- Conversation Routes ---
