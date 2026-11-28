@@ -167,14 +167,50 @@ async def chat(request: ChatRequest):
 async def ws_chat(websocket: WebSocket, project_id: str):
     await websocket.accept()
 
+    # Shared across all chat turns on this connection
+    pending_tab_requests: dict[str, asyncio.Future] = {}
+    # Queue for incoming FE messages (tab_content_response, etc.) while the
+    # agent is streaming.  A background listener task fills this queue.
+    incoming: asyncio.Queue[dict] = asyncio.Queue()
+
+    async def _listen_for_responses():
+        """Read WS messages and route them: chat messages go on `incoming`,
+        tab_content_response resolves the matching Future directly."""
+        try:
+            while True:
+                data = await websocket.receive_json()
+                msg_type = data.get("type")
+
+                if msg_type == "tab_content_response":
+                    rid = data.get("request_id")
+                    content = data.get("content", "")
+                    fut = pending_tab_requests.pop(rid, None)
+                    if fut and not fut.done():
+                        fut.set_result(content)
+                elif msg_type == "console_logs_response":
+                    rid = data.get("request_id")
+                    content = data.get("content", "")
+                    fut = pending_tab_requests.pop(rid, None)
+                    if fut and not fut.done():
+                        fut.set_result(content)
+                else:
+                    await incoming.put(data)
+        except WebSocketDisconnect:
+            await incoming.put({"type": "_disconnect"})
+
+    listener = asyncio.create_task(_listen_for_responses())
+
     try:
         while True:
-            data = await websocket.receive_json()
+            data = await incoming.get()
+            if data.get("type") == "_disconnect":
+                break
             if data.get("type") != "chat":
                 continue
 
             query = data["query"]
             conversation_id = data.get("conversation_id")
+            active_tabs = data.get("active_tabs")
             provider = data.get("provider", "openai")
 
             if conversation_id:
@@ -195,6 +231,8 @@ async def ws_chat(websocket: WebSocket, project_id: str):
                 async for event in agent.stream_chat_response(
                     history,
                     project_id=project_id,
+                    active_tabs=active_tabs,
+                    pending_tab_requests=pending_tab_requests,
                     provider=provider,
                 ):
                     if event["type"] == "content":
@@ -245,8 +283,8 @@ async def ws_chat(websocket: WebSocket, project_id: str):
                     )
                 except Exception:
                     break
-    except WebSocketDisconnect:
-        pass
+    finally:
+        listener.cancel()
 
 
 # --- Conversation Routes ---

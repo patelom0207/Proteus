@@ -2,6 +2,7 @@ import asyncio
 import contextvars
 import logging
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -16,6 +17,36 @@ logger = logging.getLogger(__name__)
 current_project_dir: contextvars.ContextVar[Path] = contextvars.ContextVar(
     "current_project_dir"
 )
+
+# Context variable holding a dict of pending tab-content requests for the current
+# WS connection.  The agent's streaming loop checks for outbound events on this
+# queue so the WS handler can forward them to the browser.
+current_pending_tab_requests: contextvars.ContextVar[
+    dict[str, asyncio.Future]
+] = contextvars.ContextVar("current_pending_tab_requests")
+
+# Queue for outbound events the tool needs to push to the client (e.g.
+# request_tab_content).  The agent yields these alongside its own events.
+current_outbound_queue: contextvars.ContextVar[
+    asyncio.Queue[dict]
+] = contextvars.ContextVar("current_outbound_queue")
+
+# Per-session cache of full tab content so the agent can paginate through it
+# without re-fetching from the browser on every call.
+# Key: (tab_id, include_html) → full content string
+current_tab_content_cache: contextvars.ContextVar[
+    dict[tuple[int, bool], str]
+] = contextvars.ContextVar("current_tab_content_cache")
+
+# Per-session cache of console logs so the agent can paginate
+# without re-fetching from the browser on every call.
+# Key: (tab_id, since, levels) → full log string
+current_console_log_cache: contextvars.ContextVar[
+    dict[tuple[int, int | None, tuple[str, ...] | None], str]
+] = contextvars.ContextVar("current_console_log_cache")
+
+TAB_CONTENT_CHUNK_SIZE = 10_000
+CONSOLE_LOG_CHUNK_SIZE = 10_000
 
 DEMO_CODE_BASE = Path(__file__).parent.parent / "demo_code"
 
@@ -400,6 +431,180 @@ async def run_terminal_command(command: str, is_background: bool = False) -> str
 
 
 # ---------------------------------------------------------------------------
+# Tool 8: get_tab_content  (fetches page content from the user's browser)
+# ---------------------------------------------------------------------------
+
+
+@tool
+async def get_tab_content(
+    tab_id: int, include_html: bool = False, offset: int = 0
+) -> str:
+    """Fetch the content of a browser tab the user currently has open.
+
+    Use this when you need to inspect what the user is looking at — for example to
+    understand the structure of a page they want to build an extension for.  The
+    tab_id comes from the active_tabs list provided in the system prompt.
+
+    Results are returned in chunks of ~10 000 characters.  On the first call
+    (offset=0) the full page content is fetched from the browser and cached.
+    Pass a higher offset to retrieve subsequent chunks.
+
+    Args:
+        tab_id: The numeric Chrome tab id to read content from.
+        include_html: If True, return the raw HTML of the page body instead of
+            just the visible text.  Useful when you need to inspect DOM structure,
+            classes, or attributes.  Defaults to False (plain text).
+        offset: Character offset to start reading from.  Use 0 (default) to
+            fetch fresh content from the browser.  Use the offset indicated in
+            the response metadata to continue reading.
+
+    Returns:
+        A chunk of the page content together with pagination metadata, or an
+        error message if the tab could not be reached.
+    """
+    try:
+        pending = current_pending_tab_requests.get()
+        outbound = current_outbound_queue.get()
+        cache = current_tab_content_cache.get()
+    except LookupError:
+        return "Error: get_tab_content is not available outside of a WebSocket session."
+
+    cache_key = (tab_id, include_html)
+
+    # If offset > 0 we expect cached content from a prior offset=0 call.
+    if offset > 0:
+        full_content = cache.get(cache_key)
+        if full_content is None:
+            return (
+                "Error: No cached content for this tab/mode.  "
+                "Call get_tab_content with offset=0 first to fetch the page."
+            )
+    else:
+        # Fetch fresh content from the browser
+        request_id = uuid.uuid4().hex
+        future: asyncio.Future[str] = asyncio.get_event_loop().create_future()
+        pending[request_id] = future
+
+        await outbound.put(
+            {
+                "type": "request_tab_content",
+                "tab_id": tab_id,
+                "request_id": request_id,
+                "include_html": include_html,
+            }
+        )
+
+        try:
+            full_content = await asyncio.wait_for(future, timeout=15)
+        except asyncio.TimeoutError:
+            pending.pop(request_id, None)
+            return f"Error: Timed out waiting for content from tab {tab_id}."
+
+        # Cache the full content for subsequent paginated reads
+        cache[cache_key] = full_content
+
+    # Return the requested chunk
+    total = len(full_content)
+    chunk = full_content[offset : offset + TAB_CONTENT_CHUNK_SIZE]
+    end = offset + len(chunk)
+    has_more = end < total
+
+    header = f"[Showing characters {offset}–{end} of {total} total]"
+    footer = (
+        f"\n\n[More content available — call get_tab_content(tab_id={tab_id}, "
+        f"include_html={include_html}, offset={end}) to continue]"
+        if has_more
+        else "\n\n[End of content]"
+    )
+    return f"{header}\n\n{chunk}{footer}"
+
+
+# ---------------------------------------------------------------------------
+# Tool 9: get_console_logs  (fetches console logs from the user's browser)
+# ---------------------------------------------------------------------------
+
+
+@tool
+async def get_console_logs(
+    tab_id: int,
+    since: int | None = None,
+    levels: list[str] | None = None,
+    offset: int = 0,
+) -> str:
+    """Fetch recent console logs from a browser tab.
+
+    Use this when the user reports something doesn't work, a regression after a
+    change, or any runtime issue that might surface in console output. Load logs
+    early in debugging to capture errors/warnings tied to the current page.
+
+    Args:
+        tab_id: The numeric Chrome tab id to read logs from.
+        since: Optional unix epoch ms to filter logs (inclusive).
+        levels: Optional list of log levels to include (log, info, warn, error, debug).
+        offset: Character offset to start reading from. Use 0 (default) to
+            fetch fresh logs from the browser. Use the offset indicated in
+            the response metadata to continue reading.
+
+    Returns:
+        A chunk of logs together with pagination metadata, or an
+        error message if the tab could not be reached.
+    """
+    try:
+        pending = current_pending_tab_requests.get()
+        outbound = current_outbound_queue.get()
+        cache = current_console_log_cache.get()
+    except LookupError:
+        return "Error: get_console_logs is not available outside of a WebSocket session."
+
+    levels_key = tuple(levels) if levels else None
+    cache_key = (tab_id, since, levels_key)
+
+    if offset > 0:
+        full_logs = cache.get(cache_key)
+        if full_logs is None:
+            return (
+                "Error: No cached logs for this tab/filter.  "
+                "Call get_console_logs with offset=0 first to fetch logs."
+            )
+    else:
+        request_id = uuid.uuid4().hex
+        future: asyncio.Future[str] = asyncio.get_event_loop().create_future()
+        pending[request_id] = future
+
+        await outbound.put(
+            {
+                "type": "request_console_logs",
+                "tab_id": tab_id,
+                "request_id": request_id,
+                "since": since,
+                "levels": levels,
+            }
+        )
+
+        try:
+            full_logs = await asyncio.wait_for(future, timeout=15)
+        except asyncio.TimeoutError:
+            pending.pop(request_id, None)
+            return f"Error: Timed out waiting for logs from tab {tab_id}."
+
+        cache[cache_key] = full_logs
+
+    total = len(full_logs)
+    chunk = full_logs[offset : offset + CONSOLE_LOG_CHUNK_SIZE]
+    end = offset + len(chunk)
+    has_more = end < total
+
+    header = f"[Showing characters {offset}–{end} of {total} total]"
+    footer = (
+        f"\n\n[More logs available — call get_console_logs(tab_id={tab_id}, "
+        f"since={since}, levels={levels}, offset={end}) to continue]"
+        if has_more
+        else "\n\n[End of logs]"
+    )
+    return f"{header}\n\n{chunk}{footer}"
+
+
+# ---------------------------------------------------------------------------
 # All tools for the agent
 # ---------------------------------------------------------------------------
 
@@ -410,6 +615,8 @@ BASE_TOOLS = [
     create_file,
     edit_file,
     run_terminal_command,
+    get_tab_content,
+    get_console_logs,
 ]
 
 

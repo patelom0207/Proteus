@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
@@ -9,7 +10,11 @@ from utils.prompts import SYSTEM_PROMPT
 from utils.tools import (
     BASE_TOOLS,
     DEMO_CODE_BASE,
+    current_console_log_cache,
+    current_outbound_queue,
+    current_pending_tab_requests,
     current_project_dir,
+    current_tab_content_cache,
     get_available_tools,
 )
 
@@ -48,9 +53,23 @@ class EvolveAgent:
     def _build_messages(
         self,
         history: list[dict],
+        active_tabs: list[dict] | None = None,
     ) -> list:
         """Convert dict-based history to LangChain message objects."""
         prompt = SYSTEM_PROMPT
+
+        if active_tabs:
+            tab_lines = []
+            for tab in active_tabs:
+                marker = " (active)" if tab.get("active") else ""
+                tab_lines.append(
+                    f"- id={tab['id']}  {tab.get('title', '(no title)')}  {tab.get('url', '')}{marker}"
+                )
+            prompt += (
+                "\n\n## User's Open Browser Tabs\n"
+                "Use `get_tab_content(tab_id)` to fetch a page's text when needed.\n"
+                + "\n".join(tab_lines)
+            )
 
         messages = [SystemMessage(content=prompt)]
         for msg in history:
@@ -112,6 +131,8 @@ class EvolveAgent:
         self,
         history: list[dict],
         project_id: str,
+        active_tabs: list[dict] | None = None,
+        pending_tab_requests: dict | None = None,
         provider: str = "openai",
     ) -> AsyncGenerator[dict, None]:
         """Stream conversation history to the LLM, execute tool calls, and yield event dicts.
@@ -120,9 +141,21 @@ class EvolveAgent:
         - {"type": "content", "content": "..."} for text chunks
         - {"type": "tool_start", "name": "...", "args": {...}} when a tool begins
         - {"type": "tool_end", "name": "..."} when a tool finishes
+        - {"type": "request_tab_content", ...} when a tool needs browser data
         """
         bound_llm = self._prepare_request(project_id, provider=provider)
-        messages = self._build_messages(history)
+        messages = self._build_messages(
+            history,
+            active_tabs=active_tabs,
+        )
+
+        # Set up the outbound queue so get_tab_content can push events
+        outbound: asyncio.Queue[dict] = asyncio.Queue()
+        current_outbound_queue.set(outbound)
+        current_tab_content_cache.set({})
+        current_console_log_cache.set({})
+        if pending_tab_requests is not None:
+            current_pending_tab_requests.set(pending_tab_requests)
 
         while True:
             full_response = None
@@ -152,7 +185,22 @@ class EvolveAgent:
                 tool = self.all_tools[resolved_name]
                 yield {"type": "tool_start", "name": resolved_name, "args": tool_call["args"]}
 
-                result = await tool.ainvoke(tool_call["args"])
+                # Run the tool concurrently with draining the outbound queue,
+                # so request_tab_content events are yielded while the tool awaits.
+                tool_task = asyncio.create_task(tool.ainvoke(tool_call["args"]))
+
+                while not tool_task.done():
+                    # Drain any outbound events the tool pushed (e.g. request_tab_content)
+                    while not outbound.empty():
+                        yield outbound.get_nowait()
+                    # Give the tool a chance to make progress
+                    await asyncio.sleep(0.05)
+
+                result = tool_task.result()
+                # Drain any remaining events
+                while not outbound.empty():
+                    yield outbound.get_nowait()
+
                 print(f"[tool:{resolved_name}] {result}")
                 yield {"type": "tool_end", "name": resolved_name}
                 tool_content = str(result) or "(No output)"
