@@ -605,6 +605,59 @@ async def get_console_logs(
 
 
 # ---------------------------------------------------------------------------
+# Tool 10: validate_extension
+# ---------------------------------------------------------------------------
+
+
+@tool
+async def validate_extension() -> str:
+    """Validate the Chrome extension in the current project workspace.
+
+    Runs four layers of checks that mirror what Chrome does when loading an
+    unpacked extension:
+
+    1. Manifest validation — required fields, valid keys, valid permissions.
+    2. File references — every path declared in manifest.json exists on disk.
+    3. JavaScript syntax — runs `node --check` on .js files to catch syntax errors.
+    4. MV3 compatibility — scans for removed/changed APIs (e.g. chrome.browserAction).
+
+    Call this after creating or significantly modifying an extension to catch
+    errors *before* the user tries to load it in Chrome.
+
+    Returns:
+        A human-readable validation report listing errors and warnings,
+        or a success message if no issues were found.
+    """
+    from utils.extension_validator import validate_extension as _validate
+
+    try:
+        project_dir = current_project_dir.get()
+    except LookupError:
+        return "Error: No project workspace is set."
+
+    issues = _validate(project_dir)
+
+    if not issues:
+        return "Validation passed — no errors or warnings found."
+
+    errors = [i for i in issues if i["level"] == "error"]
+    warnings = [i for i in issues if i["level"] == "warning"]
+
+    parts: list[str] = []
+    if errors:
+        parts.append(f"## Errors ({len(errors)})")
+        for e in errors:
+            parts.append(f"- [{e['category']}] {e['message']}")
+    if warnings:
+        parts.append(f"## Warnings ({len(warnings)})")
+        for w in warnings:
+            parts.append(f"- [{w['category']}] {w['message']}")
+
+    summary = f"Validation found {len(errors)} error(s) and {len(warnings)} warning(s)."
+    return summary + "\n\n" + "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # All tools for the agent
 # ---------------------------------------------------------------------------
 
@@ -617,6 +670,7 @@ BASE_TOOLS = [
     run_terminal_command,
     get_tab_content,
     get_console_logs,
+    validate_extension,
 ]
 
 
