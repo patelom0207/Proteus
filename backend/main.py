@@ -6,7 +6,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from utils.ai import get_chat_response
+from utils.agent import EvolveAgent
 from utils.config import get_secondary_client, get_secondary_model
 from utils.db import (
     create_conversation,
@@ -23,6 +23,8 @@ from utils.db import (
 from utils.tools import DEMO_CODE_BASE
 
 logger = logging.getLogger(__name__)
+
+agent = EvolveAgent()
 
 
 async def generate_conversation_title(
@@ -144,7 +146,7 @@ async def chat(request: ChatRequest):
     await save_message(conv_id, "user", request.query)
 
     history = await get_history(conv_id)
-    assistant_msg = get_chat_response(history)
+    assistant_msg = await agent.get_chat_response(history, project_id=request.project_id)
 
     await save_message(conv_id, "assistant", assistant_msg)
 
@@ -172,6 +174,7 @@ async def list_conversations(project_id: str):
 async def get_conversation(conversation_id: str):
     rows = await get_messages(conversation_id)
     return [Message(**r) for r in rows]
+
 
 
 if __name__ == "__main__":

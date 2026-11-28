@@ -1,0 +1,164 @@
+from collections.abc import AsyncGenerator
+from pathlib import Path
+
+from langchain.chat_models import init_chat_model
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+
+from utils.config import PROVIDERS, current_provider
+from utils.prompts import SYSTEM_PROMPT
+from utils.tools import (
+    BASE_TOOLS,
+    DEMO_CODE_BASE,
+    current_project_dir,
+    get_available_tools,
+)
+
+
+class EvolveAgent:
+    def __init__(self):
+        # Create one LLM per provider so we can switch at request time
+        self._llms = {
+            name: init_chat_model(
+                model=cfg["primary_model"],
+                model_provider=cfg["model_provider"],
+            )
+            for name, cfg in PROVIDERS.items()
+        }
+        # Full tool lookup dict — used for dispatching tool calls at runtime
+        self.all_tools = {t.name: t for t in BASE_TOOLS}
+
+    def _resolve_tool_name(self, name: str) -> str:
+        """Resolve a tool name, handling duplicated names from streaming chunk concatenation.
+
+        When LangChain accumulates AIMessageChunk objects via ``+``, tool-call
+        name strings can be concatenated (e.g. ``get_tab_contentget_tab_content``).
+        This helper detects that pattern and returns the correct single name.
+        """
+        if name in self.all_tools:
+            return name
+        for known in self.all_tools:
+            if (
+                len(name) > len(known)
+                and len(name) % len(known) == 0
+                and name == known * (len(name) // len(known))
+            ):
+                return known
+        raise KeyError(f"Unknown tool: {name}")
+
+    def _build_messages(
+        self,
+        history: list[dict],
+    ) -> list:
+        """Convert dict-based history to LangChain message objects."""
+        prompt = SYSTEM_PROMPT
+
+        messages = [SystemMessage(content=prompt)]
+        for msg in history:
+            if msg["role"] == "user":
+                messages.append(HumanMessage(content=msg["content"]))
+            elif msg["role"] == "assistant":
+                messages.append(AIMessage(content=msg["content"]))
+        return messages
+
+    def _set_project_context(self, project_id: str) -> Path:
+        """Set the current project workspace directory for tool execution.
+
+        Returns the resolved project directory path.
+        """
+        project_dir = (DEMO_CODE_BASE / project_id).resolve()
+        project_dir.mkdir(parents=True, exist_ok=True)
+        current_project_dir.set(project_dir)
+        return project_dir
+
+    def _prepare_request(self, project_id: str, provider: str = "openai"):
+        """Set the project and provider context and return an LLM bound to the agent's tools."""
+        self._set_project_context(project_id)
+        current_provider.set(provider)
+
+        base_llm = self._llms.get(provider, self._llms["openai"])
+        return base_llm.bind_tools(get_available_tools())
+
+    async def get_chat_response(
+        self,
+        history: list[dict],
+        project_id: str,
+        provider: str = "openai",
+    ) -> str:
+        """Send conversation history to the LLM, execute any tool calls, and return the final reply."""
+        bound_llm = self._prepare_request(project_id, provider=provider)
+        messages = self._build_messages(history)
+
+        while True:
+            response = await bound_llm.ainvoke(messages)
+            # Some providers (e.g. NVIDIA) reject empty-string content.
+            if not response.content:
+                response.content = "\u200b"
+            messages.append(response)
+
+            if not response.tool_calls:
+                return response.content
+
+            for tool_call in response.tool_calls:
+                resolved_name = self._resolve_tool_name(tool_call["name"])
+                tool = self.all_tools[resolved_name]
+                result = await tool.ainvoke(tool_call["args"])
+                print(f"[tool:{resolved_name}] {result}")
+                tool_content = str(result) or "(No output)"
+                messages.append(
+                    ToolMessage(content=tool_content, tool_call_id=tool_call["id"])
+                )
+
+    async def stream_chat_response(
+        self,
+        history: list[dict],
+        project_id: str,
+        provider: str = "openai",
+    ) -> AsyncGenerator[dict, None]:
+        """Stream conversation history to the LLM, execute tool calls, and yield event dicts.
+
+        Yields dicts with a "type" key:
+        - {"type": "content", "content": "..."} for text chunks
+        - {"type": "tool_start", "name": "...", "args": {...}} when a tool begins
+        - {"type": "tool_end", "name": "..."} when a tool finishes
+        """
+        bound_llm = self._prepare_request(project_id, provider=provider)
+        messages = self._build_messages(history)
+
+        while True:
+            full_response = None
+            async for chunk in bound_llm.astream(messages):
+                if full_response is None:
+                    full_response = chunk
+                else:
+                    full_response = full_response + chunk
+
+                if chunk.content:
+                    yield {"type": "content", "content": chunk.content}
+
+            if full_response is None:
+                return
+
+            # Some providers (e.g. NVIDIA) reject empty-string content.
+            # When the LLM only produces tool calls, content is "".
+            if not full_response.content:
+                full_response.content = "\u200b"
+            messages.append(full_response)
+
+            if not full_response.tool_calls:
+                return
+
+            for tool_call in full_response.tool_calls:
+                resolved_name = self._resolve_tool_name(tool_call["name"])
+                tool = self.all_tools[resolved_name]
+                yield {"type": "tool_start", "name": resolved_name, "args": tool_call["args"]}
+
+                result = await tool.ainvoke(tool_call["args"])
+                print(f"[tool:{resolved_name}] {result}")
+                yield {"type": "tool_end", "name": resolved_name}
+                tool_content = str(result) or "(No output)"
+                messages.append(
+                    ToolMessage(content=tool_content, tool_call_id=tool_call["id"])
+                )
+
+            # All tool calls done; LLM will process results next iteration
+            yield {"type": "thinking"}
