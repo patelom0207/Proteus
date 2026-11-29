@@ -1,4 +1,4 @@
-// Background owns the single source of truth for clicked elements.
+// Background owns the single source of truth for clicked elements and sidepanel state.
 import {
   CLICKED_ELEMENTS_KEY,
   MESSAGE_TYPES,
@@ -9,6 +9,24 @@ import {
 
 type StorageState = {
   [CLICKED_ELEMENTS_KEY]?: ClickedElementStored[]
+}
+
+type SidePanelState = {
+  tabId?: number
+  isOpen?: boolean
+}
+
+type ConsoleLogEntry = {
+  timestamp: number
+  level: 'log' | 'info' | 'warn' | 'error' | 'debug'
+  message: string
+  url?: string
+}
+
+type ConsoleLogFilters = {
+  since?: number
+  levels?: Array<ConsoleLogEntry['level']>
+  limit?: number
 }
 
 function getStoredList(stored: StorageState): ClickedElementStored[] {
@@ -34,6 +52,25 @@ function respondOk(sendResponse: (response: { ok: boolean }) => void) {
 
 function respondNoTab(sendResponse: (response: { ok: boolean } | { elements: ClickedElementStored[] }) => void) {
   sendResponse({ ok: false })
+}
+
+function sendSidepanelState(tabId: number, isOpen: boolean) {
+  chrome.tabs.sendMessage(tabId, {
+    type: isOpen ? MESSAGE_TYPES.sidepanelOpen : MESSAGE_TYPES.sidepanelClose,
+  }).catch(() => {})
+}
+
+async function broadcastSidepanelState(isOpen: boolean) {
+  const tabs = await chrome.tabs.query({})
+  await Promise.allSettled(
+    tabs
+      .filter((tab) => typeof tab.id === 'number')
+      .map((tab) =>
+        chrome.tabs.sendMessage(tab.id as number, {
+          type: isOpen ? MESSAGE_TYPES.sidepanelOpen : MESSAGE_TYPES.sidepanelClose,
+        }),
+      ),
+  )
 }
 
 function sendUnhighlightSelector(tabId: number, selector: string) {
@@ -92,6 +129,43 @@ async function broadcastClickedElementsUpdated(elements: ClickedElementStored[])
   )
 }
 
+const sidepanelStateByTab = new Map<number, boolean>()
+let isSidepanelOpen = false
+const INITIAL_RELOAD_KEY = 'evolveSidepanelInitialReloadDone'
+
+const consoleLogsByTab = new Map<number, ConsoleLogEntry[]>()
+const MAX_CONSOLE_LOGS_PER_TAB = 500
+
+function appendConsoleLog(tabId: number, entry: ConsoleLogEntry) {
+  const list = consoleLogsByTab.get(tabId) ?? []
+  list.push(entry)
+  if (list.length > MAX_CONSOLE_LOGS_PER_TAB) {
+    list.splice(0, list.length - MAX_CONSOLE_LOGS_PER_TAB)
+  }
+  consoleLogsByTab.set(tabId, list)
+}
+
+function filterConsoleLogs(tabId: number, filters: ConsoleLogFilters = {}) {
+  const list = consoleLogsByTab.get(tabId) ?? []
+  const since = typeof filters.since === 'number' ? filters.since : undefined
+  const levels = Array.isArray(filters.levels) && filters.levels.length > 0
+    ? new Set(filters.levels)
+    : null
+  const limit = typeof filters.limit === 'number' && filters.limit > 0 ? filters.limit : MAX_CONSOLE_LOGS_PER_TAB
+
+  const filtered = list.filter((entry) => {
+    if (since !== undefined && entry.timestamp < since) return false
+    if (levels && !levels.has(entry.level)) return false
+    return true
+  })
+
+  return filtered.slice(-limit)
+}
+
+function clearConsoleLogs(tabId: number) {
+  consoleLogsByTab.delete(tabId)
+}
+
 async function readClickedElements(): Promise<ClickedElementStored[]> {
   const stored: StorageState = await chrome.storage.local.get(CLICKED_ELEMENTS_KEY)
   return dedupeBySelector(getStoredList(stored))
@@ -128,14 +202,46 @@ async function updateClickedElements(
   return next
 }
 
+async function setSidepanelState(tabId: number, open: boolean) {
+  isSidepanelOpen = open
+  sidepanelStateByTab.set(tabId, open)
+  sendSidepanelState(tabId, open)
+  await broadcastSidepanelState(open)
+}
+
+async function reloadAllTabsOnce() {
+  const stored = await chrome.storage.local.get(INITIAL_RELOAD_KEY)
+  if (stored?.[INITIAL_RELOAD_KEY]) return
+
+  await chrome.storage.local.set({ [INITIAL_RELOAD_KEY]: true })
+  const tabs = await chrome.tabs.query({})
+  await Promise.allSettled(
+    tabs
+      .filter((tab) => typeof tab.id === 'number')
+      .map((tab) => chrome.tabs.reload(tab.id as number)),
+  )
+}
+
 
 /**
  * Opens the side panel when the extension action is clicked.
  */
 chrome.action.onClicked.addListener((tab) => {
   if (tab.id) {
+    void setSidepanelState(tab.id, true)
     chrome.sidePanel.open({ tabId: tab.id })
   }
+})
+
+const sidePanelApi = chrome.sidePanel as unknown as {
+  onStateChanged?: { addListener: (callback: (state: SidePanelState) => void) => void }
+}
+
+sidePanelApi.onStateChanged?.addListener((state: SidePanelState) => {
+  const tabId = state.tabId
+  if (!tabId) return
+  const isOpen = Boolean(state.isOpen)
+  void setSidepanelState(tabId, isOpen)
 })
 
 /**
@@ -166,6 +272,50 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
 
+  if (type === MESSAGE_TYPES.storeConsoleLog) {
+    if (!tabId) {
+      respondNoTab(sendResponse)
+      return false
+    }
+
+    const payload = message?.payload as ConsoleLogEntry | undefined
+    if (!payload || typeof payload.message !== 'string' || typeof payload.timestamp !== 'number') {
+      respondOk(sendResponse)
+      return false
+    }
+
+    appendConsoleLog(tabId, {
+      level: payload.level ?? 'log',
+      timestamp: payload.timestamp,
+      message: payload.message,
+      url: payload.url,
+    })
+    respondOk(sendResponse)
+    return false
+  }
+
+  if (type === MESSAGE_TYPES.getConsoleLogs) {
+    if (!tabId) {
+      sendResponse({ logs: [] })
+      return false
+    }
+
+    const filters: ConsoleLogFilters = {
+      since: message?.since,
+      levels: message?.levels,
+      limit: message?.limit,
+    }
+
+    const logs = filterConsoleLogs(tabId, filters)
+    sendResponse({ logs })
+    return false
+  }
+
+  if (type === MESSAGE_TYPES.clearConsoleLogs) {
+    if (tabId) clearConsoleLogs(tabId)
+    respondOk(sendResponse)
+    return false
+  }
 
   if (type === MESSAGE_TYPES.storeClicked) {
     if (!tabId) {
@@ -294,13 +444,59 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
 
+  if (type === MESSAGE_TYPES.getSidepanelState) {
+    if (tabId) {
+      const known = sidepanelStateByTab.has(tabId)
+      const isOpen = known ? Boolean(sidepanelStateByTab.get(tabId)) : false
+      sendResponse({ isOpen, known })
+      return true
+    }
+    sendResponse({ isOpen: Boolean(isSidepanelOpen), known: false })
+    return true
+  }
+
+  if (type === MESSAGE_TYPES.sidepanelOpen) {
+    if (!tabId) {
+      respondNoTab(sendResponse)
+      return false
+    }
+    void setSidepanelState(tabId, true)
+      .then(() => reloadAllTabsOnce())
+      .then(() => respondOk(sendResponse))
+    return true
+  }
+
+  if (type === MESSAGE_TYPES.sidepanelClose) {
+    if (!tabId) {
+      respondNoTab(sendResponse)
+      return false
+    }
+    void setSidepanelState(tabId, false).then(() => respondOk(sendResponse))
+    return true
+  }
+
   return false
+})
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  consoleLogsByTab.delete(tabId)
+  sidepanelStateByTab.delete(tabId)
 })
 
 /**
  * Cleans up stored elements when a tab is closed.
  */
 chrome.tabs.onRemoved.addListener((tabId) => {
+  sidepanelStateByTab.delete(tabId)
   // Filter out entries associated with the closed tab.
   updateClickedElements((list) => list.filter((item) => item?.tabId !== tabId))
+})
+
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  await sendSidepanelState(tabId, isSidepanelOpen)
+})
+
+chrome.tabs.onCreated.addListener(async (tab) => {
+  if (typeof tab.id !== 'number') return
+  await sendSidepanelState(tab.id, isSidepanelOpen)
 })
