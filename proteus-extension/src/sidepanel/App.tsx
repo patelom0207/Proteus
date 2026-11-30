@@ -4,6 +4,7 @@ import {
   MESSAGE_TYPES,
   type ClickedElementStored,
 } from '../shared/messages'
+import './App.css'
 
 const API_URL = 'http://localhost:8000'
 const WS_URL = API_URL.replace(/^http/, 'ws')
