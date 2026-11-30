@@ -1,4 +1,4 @@
-# 🧬 Proteus
+# Proteus
 
 **An AI coding agent with full browser context that builds Chrome extensions and loads them into your browser in real time.**
 
@@ -6,7 +6,7 @@ Describe the extension you want in plain English. Proteus writes it, lints and t
 
 ---
 
-## ✨ Examples
+## Examples
 
 These were built for me and my friends, each in 1-2 prompts:
 
@@ -18,7 +18,7 @@ These were built for me and my friends, each in 1-2 prompts:
 
 ---
 
-## 🏗️ Architecture
+## Architecture
 
 ![Proteus architecture](docs/architecture.png)
 
