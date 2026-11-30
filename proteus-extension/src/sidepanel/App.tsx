@@ -24,6 +24,12 @@ interface Conversation {
   created_at: string
 }
 
+interface Rule {
+  id: string
+  content: string
+  created_at: string
+}
+
 type TabMatch = {
   id: number
   title: string
@@ -33,6 +39,7 @@ type TabMatch = {
 type MessagePart =
   | { type: 'text'; content: string }
   | { type: 'tool'; name: string; label: string; status: 'running' | 'done'; favIconUrl?: string }
+  | { type: 'extension_ready'; path: string }
 
 type DisplayPart =
   | { type: 'text'; content: string }
@@ -95,6 +102,123 @@ function getToolLabel(
   }
 }
 
+// --- Extension install card with auto-load support ---
+type InstallCardState = 'idle' | 'loading' | 'success' | 'error'
+
+function ExtensionInstallCard({ path, projectId }: { path: string; projectId?: string }) {
+  const [state, setState] = useState<InstallCardState>('idle')
+  const [errorMsg, setErrorMsg] = useState('')
+  const [copied, setCopied] = useState(false)
+
+  const handleLoad = async () => {
+    if (!projectId) return
+    setState('loading')
+    setErrorMsg('')
+    try {
+      const res = await fetch(`${API_URL}/api/load-extension/${projectId}`, { method: 'POST' })
+      const data = await res.json()
+      if (data.success) {
+        setState('success')
+      } else {
+        setState('error')
+        setErrorMsg(data.error || 'Automation failed.')
+      }
+    } catch {
+      setState('error')
+      setErrorMsg('Could not reach the backend server.')
+    }
+  }
+
+  const handleCopyPath = () => {
+    navigator.clipboard.writeText(path)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 2000)
+  }
+
+  return (
+    <div className="extension-install-card">
+      <div className="extension-install-header">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+          <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+          <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
+          <line x1="12" y1="22.08" x2="12" y2="12" />
+        </svg>
+        <span>Extension ready to install</span>
+      </div>
+      <div className="extension-install-path">{path}</div>
+
+      {state === 'idle' && (
+        <div className="extension-install-actions">
+          <button
+            className="extension-install-btn extension-install-btn-primary"
+            onClick={handleLoad}
+            disabled={!projectId}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M12 5v14M5 12l7 7 7-7" />
+            </svg>
+            Load Extension
+          </button>
+        </div>
+      )}
+
+      {state === 'loading' && (
+        <div className="extension-install-actions">
+          <button className="extension-install-btn extension-install-btn-loading" disabled>
+            <svg className="tool-spinner" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
+            </svg>
+            Loading extension...
+          </button>
+        </div>
+      )}
+
+      {state === 'success' && (
+        <div className="extension-install-status extension-install-success">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+            <polyline points="20 6 9 17 4 12" />
+          </svg>
+          Extension loaded into Chrome
+        </div>
+      )}
+
+      {state === 'error' && (
+        <>
+          <div className="extension-install-status extension-install-error">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="12" cy="12" r="10" />
+              <line x1="15" y1="9" x2="9" y2="15" />
+              <line x1="9" y1="9" x2="15" y2="15" />
+            </svg>
+            {errorMsg}
+          </div>
+          <div className="extension-install-fallback">Load manually instead:</div>
+          <div className="extension-install-actions">
+            <button className="extension-install-btn" onClick={handleCopyPath}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              {copied ? 'Copied!' : 'Copy path'}
+            </button>
+            <button
+              className="extension-install-btn extension-install-btn-primary"
+              onClick={() => chrome.tabs.create({ url: 'chrome://extensions' })}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
+              </svg>
+              Open Extensions page
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 // Sidepanel chat UI with inline, coalesced selection chips inside a contenteditable editor.
 export default function App() {
   // Project state
@@ -118,6 +242,10 @@ export default function App() {
     top: number
     left: number
   } | null>(null)
+
+  // Rules state
+  const [rules, setRules] = useState<Rule[]>([])
+  const [rulesOpen, setRulesOpen] = useState(false)
 
   // Provider state
   const [provider, setProvider] = useState<'openai' | 'nvidia'>('openai')
@@ -1364,6 +1492,15 @@ export default function App() {
           return
         }
 
+        // Backend extracted new rules from the conversation
+        if (data.type === 'rules_updated') {
+          const newRules = data.rules as Rule[]
+          if (Array.isArray(newRules) && newRules.length > 0) {
+            setRules((prev) => [...prev, ...newRules])
+          }
+          return
+        }
+
         messageHandlerRef.current?.(data)
       } catch {
         // ignore malformed messages
@@ -1461,8 +1598,10 @@ export default function App() {
     setActiveConversationId(null)
     setMessages([])
     setError('')
+    setRulesOpen(false)
     setSidebarView('conversations')
     fetchConversations(project.id)
+    fetchRules(project.id)
   }
 
   // --- Conversation operations ---
@@ -1473,6 +1612,29 @@ export default function App() {
       if (res.ok) {
         const data: Conversation[] = await res.json()
         setConversations(data)
+      }
+    } catch {
+      // Silently fail
+    }
+  }
+
+  const fetchRules = async (projectId: string) => {
+    try {
+      const res = await fetch(`${API_URL}/projects/${projectId}/rules`)
+      if (res.ok) {
+        const data: Rule[] = await res.json()
+        setRules(data)
+      }
+    } catch {
+      // Silently fail
+    }
+  }
+
+  const handleDeleteRule = async (ruleId: string) => {
+    try {
+      const res = await fetch(`${API_URL}/rules/${ruleId}`, { method: 'DELETE' })
+      if (res.ok) {
+        setRules((prev) => prev.filter((r) => r.id !== ruleId))
       }
     } catch {
       // Silently fail
@@ -1665,6 +1827,14 @@ export default function App() {
             break
           }
         }
+        updateAssistantMessage()
+        return
+      }
+
+      // Extension ready for install
+      if (data.type === 'extension_ready') {
+        parts.push({ type: 'extension_ready', path: data.path })
+        ensureAssistantMessage()
         updateAssistantMessage()
         return
       }
@@ -1965,14 +2135,60 @@ export default function App() {
             <option value="nvidia">NVIDIA</option>
           </select>
           {activeProject && (
-            <button className="new-chat-header-btn" onClick={startNewConversation} title="New chat">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M12 20h9" />
-                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
-              </svg>
-            </button>
+            <>
+              <button
+                className={`new-chat-header-btn ${rulesOpen ? 'active' : ''}`}
+                onClick={() => setRulesOpen(!rulesOpen)}
+                title="Agent memory"
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M12 2a7 7 0 0 1 7 7c0 2.38-1.19 4.47-3 5.74V17a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2v-2.26C6.19 13.47 5 11.38 5 9a7 7 0 0 1 7-7z" />
+                  <line x1="10" y1="22" x2="14" y2="22" />
+                </svg>
+                {rules.length > 0 && <span className="rules-badge">{rules.length}</span>}
+              </button>
+              <button className="new-chat-header-btn" onClick={startNewConversation} title="New chat">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+                </svg>
+              </button>
+            </>
           )}
         </div>
+
+        {/* Rules panel */}
+        {rulesOpen && (
+          <div className="rules-panel">
+            <div className="rules-panel-header">
+              <span className="rules-panel-title">Agent Memory</span>
+              <span className="rules-panel-count">{rules.length} rule{rules.length !== 1 ? 's' : ''}</span>
+            </div>
+            {rules.length === 0 ? (
+              <div className="rules-empty">
+                No rules yet. The agent will learn your preferences as you chat.
+              </div>
+            ) : (
+              <div className="rules-list">
+                {rules.map((rule) => (
+                  <div key={rule.id} className="rules-item">
+                    <span className="rules-item-content">{rule.content}</span>
+                    <button
+                      className="rules-item-delete"
+                      onClick={() => handleDeleteRule(rule.id)}
+                      title="Delete rule"
+                    >
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <line x1="18" y1="6" x2="6" y2="18" />
+                        <line x1="6" y1="6" x2="18" y2="18" />
+                      </svg>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Messages */}
         <div className="messages-container">
@@ -2018,6 +2234,8 @@ export default function App() {
                       )}
                       <span className="tool-call-label">{part.label}</span>
                     </div>
+                  ) : part.type === 'extension_ready' ? (
+                    <ExtensionInstallCard key={j} path={part.path} projectId={activeProject?.id} />
                   ) : (
                     <div key={j} className="message-content">
                       <ReactMarkdown>{part.content}</ReactMarkdown>
