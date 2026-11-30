@@ -35,7 +35,7 @@ These were built for me and my friends, each in 1-2 prompts:
 
 ---
 
-## 🧰 Tech Stack
+## Tech Stack
 
 | Layer | Tools |
 |---|---|
@@ -48,7 +48,7 @@ These were built for me and my friends, each in 1-2 prompts:
 
 ---
 
-## 🚀 Getting Started
+## Quickstart
 
 > **TODO:** Add setup steps: prerequisites, required API keys (OpenAI, NVIDIA), install command, how to start the server, and how to load the Proteus extension in Chrome (`chrome://extensions` → Developer mode → Load unpacked).
 
